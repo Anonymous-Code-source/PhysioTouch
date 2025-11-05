@@ -30,7 +30,7 @@ def parse_args():
                         help='TensorBoard日志保存路径')
     parser.add_argument('--device', default='cuda',
                         help='训练设备: cuda 或 cpu')
-    parser.add_argument('--gpu_ids', default='0', type=str,
+    parser.add_argument('--gpu_ids', default='0,1,2', type=str,
                         help='指定使用的GPU ID，例如: "0" 或 "0,1,2,3"。留空则使用所有可用GPU')
     parser.add_argument('--batch_size', default=64, type=int,
                         help='每个GPU的批次大小')

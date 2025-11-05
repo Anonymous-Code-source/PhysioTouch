@@ -36,7 +36,7 @@ class PretrainDataset_Contact(Dataset):
         datasets = [  
             {  
                 'root_dir': '/data/tactile_datasets/S1_dataset/Tacquad/',  
-                'csv_file': '/home/shipeng/PhysioTouch/Tacquad.csv'  
+                'csv_file': '/data/tactile_datasets/S1_dataset/Tacquad/Tacquad.csv'  
             }
         ]  
 
@@ -75,8 +75,8 @@ class PretrainDataset_Contact(Dataset):
         if mode == 'train':
             self.transform = transforms.Compose([
                 transforms.Resize(size=(224, 224)),
-                transforms.RandomHorizontalFlip(p=0.5),
-                transforms.RandomVerticalFlip(p=0.5),
+                # transforms.RandomHorizontalFlip(p=0.5),
+                # transforms.RandomVerticalFlip(p=0.5),
                 transforms.ColorJitter(brightness=0.4, contrast=0.4, saturation=0.5, hue=0.3),
                 transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
             ])
@@ -120,4 +120,3 @@ class PretrainDataset_Contact(Dataset):
         img = self.transform(img)  
         
         return img
-

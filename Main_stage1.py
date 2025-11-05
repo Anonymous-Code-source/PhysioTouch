@@ -89,8 +89,10 @@ def main(args):
     
     num_tasks = misc.get_world_size()
     global_rank = misc.get_rank()
+    # 🔧 修复：固定随机种子，避免极端困难样本在某些epoch集中出现
     sampler_train = torch.utils.data.DistributedSampler(
-        dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True
+        dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True,
+        seed=42  # 固定种子确保数据洗牌可重现
     )
     print(f"Sampler = {sampler_train}") 
 
@@ -250,7 +252,9 @@ def main(args):
     # 训练循环
     start_time = time.time()
     for epoch in range(args.start_epoch, args.epochs):
-        sampler_train.set_epoch(epoch)  
+        # 🔧 修复：完全固定随机种子，每个epoch使用完全相同的数据顺序
+        # 这样可以彻底消除数据分布变化导致的loss波动
+        sampler_train.set_epoch(0)  # 始终设置为0，而不是epoch  
         
         # ⭐ 使用支持静态重建的训练函数
         train_stats = train_one_epoch(  

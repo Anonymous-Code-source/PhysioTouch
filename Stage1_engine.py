@@ -1,8 +1,14 @@
 """
 stage1_engine_static.py - 支持静态重建损失的训练引擎
 
-版本: v2.1 (Bug Fix)
+版本: v2.3 (Memory Leak & Stability Fix)
 修复:
+- 🔥🔥🔥 修复NaN跳过时的梯度内存泄漏（添加optimizer.zero_grad()和torch.cuda.empty_cache()）
+- 🔥🔥 增强梯度裁剪（从1.0降低到0.5）以更好地防止loss暴涨后的数值不稳定
+- 🔥🔥 添加定期内存清理机制（每50个batch清理一次）
+- 🔥🔥 添加Loss暴涨实时检测和警告系统
+- 🔥 修复分布式训练中NaN导致的NCCL死锁问题
+- 🔥 添加分布式同步的NaN检查，确保所有GPU同步跳过异常batch
 - 修复 ZeroDivisionError: 延迟创建 meter，避免 count=0
 - 只在实际使用时才创建和更新 loss_static 和 loss_dynamic
 
@@ -11,6 +17,7 @@ stage1_engine_static.py - 支持静态重建损失的训练引擎
 - 支持动态重建+预测损失（data_type=1，4帧视频）
 - 随机选择静态或动态模式进行训练
 - 分别记录和监控两种损失
+- Loss暴涨检测（基于滑动窗口平均值）
 
 参考: AnyTouch - Learning Unified Static-Dynamic Representation
 """
@@ -18,8 +25,11 @@ stage1_engine_static.py - 支持静态重建损失的训练引擎
 import math
 import sys
 import random
+import os
+from datetime import datetime
 
 import torch
+import torch.distributed as dist
 import wandb  # ⭐ 添加 Wandb
 import util.misc as misc
 import util.lr_sched as lr_sched
@@ -84,11 +94,20 @@ def train_one_epoch(
     static_count = 0
     dynamic_count = 0
     joint_count = 0
+    
+    # 🔥 新增：用于Loss暴涨检测的滑动窗口
+    loss_history = []
+    loss_window_size = 20  # 使用最近20个batch计算平均值
+    loss_spike_threshold = 3.0  # Loss暴涨阈值（超过平均值3倍）
 
     # ====================================================================
     # 训练循环
     # ====================================================================
-    for data_iter_step, samples in enumerate(metric_logger.log_every(data_loader, print_freq, header)):  
+    for data_iter_step, samples in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
+        
+        # 🔥 新增：定期清理GPU内存碎片（每50个batch）
+        if data_iter_step > 0 and data_iter_step % 50 == 0:
+            torch.cuda.empty_cache()  
 
         # 学习率调度 (每个迭代调整，而不是每个 epoch)
         if data_iter_step % accum_iter == 0:  
@@ -110,19 +129,77 @@ def train_one_epoch(
                 # ════════════════════════════════════════════════════════
                 loss_static, loss_dynamic, loss_recon, loss_pred, pred, mask = model(samples, data_type='joint')
                 
-                # 检查loss有效性
-                if not math.isfinite(loss_static.item()):
-                    print(f"⚠️ Warning: loss_static is {loss_static.item()}, skipping this batch")
-                    continue
+                # ⭐ 检查loss有效性（本地检查）
+                loss_static_valid = math.isfinite(loss_static.item())
+                loss_dynamic_valid = math.isfinite(loss_dynamic.item())
+                local_loss_valid = loss_static_valid and loss_dynamic_valid
                 
-                if not math.isfinite(loss_dynamic.item()):
-                    print(f"⚠️ Warning: loss_dynamic is {loss_dynamic.item()}, skipping this batch")
+                # 🔥 关键修复：分布式同步NaN检查
+                # 将本地检查结果同步到所有GPU
+                if misc.is_dist_avail_and_initialized():
+                    # 创建一个tensor来存储检查结果 (1=valid, 0=invalid)
+                    loss_valid_tensor = torch.tensor([1.0 if local_loss_valid else 0.0], 
+                                                     device=device, dtype=torch.float32)
+                    # all_reduce: 如果任何GPU检测到invalid，结果会<world_size
+                    dist.all_reduce(loss_valid_tensor, op=dist.ReduceOp.SUM)
+                    world_size = dist.get_world_size()
+                    all_losses_valid = (loss_valid_tensor.item() == world_size)
+                else:
+                    all_losses_valid = local_loss_valid
+                
+                # 如果任何GPU检测到NaN，所有GPU同步跳过这个batch
+                if not all_losses_valid:
+                    rank = misc.get_rank()
+                    if not local_loss_valid:
+                        # 保存异常数据用于调试
+                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        debug_file = os.path.join(args.output_dir, f'nan_debug_rank{rank}_epoch{epoch}_step{data_iter_step}_{timestamp}.txt')
+                        try:
+                            with open(debug_file, 'w') as f:
+                                f.write(f"Epoch: {epoch}, Step: {data_iter_step}, Rank: {rank}\n")
+                                f.write(f"loss_static: {loss_static.item()}\n")
+                                f.write(f"loss_dynamic: {loss_dynamic.item()}\n")
+                                f.write(f"loss_recon: {loss_recon.item()}\n")
+                                f.write(f"loss_pred: {loss_pred.item()}\n")
+                                f.write(f"samples shape: {samples.shape}\n")
+                                f.write(f"samples min: {samples.min().item()}, max: {samples.max().item()}\n")
+                                f.write(f"mask sum: {mask.sum().item()}, mask shape: {mask.shape}\n")
+                                f.write(f"pred shape: {pred.shape}\n")
+                                f.write(f"pred min: {pred.min().item()}, max: {pred.max().item()}\n")
+                        except Exception as e:
+                            print(f"⚠️ Failed to save debug info: {e}")
+                    
+                    print(f"🔥 [Rank {misc.get_rank()}] NaN detected in batch {data_iter_step}, all GPUs skipping synchronously")
+                    
+                    # 🔥🔥🔥 关键修复：清空梯度防止内存泄漏
+                    optimizer.zero_grad()
+                    
+                    # 🔥🔥🔥 关键修复：清理GPU内存碎片
+                    torch.cuda.empty_cache()
+                    
+                    # 同步跳过：所有GPU一起continue，保持分布式同步
                     continue
                 
                 # 加权组合
                 alpha = args.alpha
                 beta = args.beta
                 loss = alpha * loss_static + beta * loss_dynamic
+                
+                # 🔥 新增：Loss暴涨检测
+                current_loss = loss.item()
+                if len(loss_history) >= loss_window_size:
+                    avg_loss = sum(loss_history[-loss_window_size:]) / loss_window_size
+                    if current_loss > avg_loss * loss_spike_threshold:
+                        print(f"⚠️ [Rank {misc.get_rank()}] Loss spike detected at batch {data_iter_step}!")
+                        print(f"   Current loss: {current_loss:.4f}")
+                        print(f"   Average loss (last {loss_window_size} batches): {avg_loss:.4f}")
+                        print(f"   Spike ratio: {current_loss/avg_loss:.2f}x")
+                        print(f"   loss_static: {loss_static.item():.4f}, loss_dynamic: {loss_dynamic.item():.4f}")
+                
+                # 更新loss历史记录
+                loss_history.append(current_loss)
+                if len(loss_history) > loss_window_size * 2:  # 保留最近40个batch的历史
+                    loss_history.pop(0)
                 
                 # 记录详细信息
                 data_type_name = 'joint'
@@ -153,17 +230,22 @@ def train_one_epoch(
 
         # 检查损失是否有效（避免 NaN 或 Inf）
         if not math.isfinite(loss_value):  
-            print(f"Loss is {loss_value} (mode: {data_type_name}), stopping training")
+            print(f"❌ Loss is {loss_value} (mode: {data_type_name}), stopping training")
+            print(f"   This should not happen after NaN check. Investigate immediately!")
             sys.exit(1)  
 
-        # 梯度累积
+        # 梯度累积 + 🔥 梯度裁剪
         loss /= accum_iter  
+        # 🔥 增强梯度裁剪：从1.0降低到0.5，更激进地防止梯度爆炸
+        # 降低阈值可以更好地抑制loss暴涨导致的数值不稳定
         loss_scaler(
-            loss, optimizer, parameters=model.parameters(),
+            loss, optimizer, 
+            clip_grad=0.5,  # ⭐⭐⭐ 增强梯度裁剪：从1.0降低到0.5
+            parameters=model.parameters(),
             update_grad=(data_iter_step + 1) % accum_iter == 0
         )  
         
-        if (data_iter_step + 1) % accum_iter == 0:  
+        if (data_iter_step + 1) % accum_iter == 0:
             optimizer.zero_grad()  
 
         torch.cuda.synchronize()  

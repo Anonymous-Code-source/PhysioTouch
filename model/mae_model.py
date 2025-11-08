@@ -33,7 +33,7 @@ class TactileMAE(nn.Module):
 
         self.touch_model = CLIPVisionTransformer(config.vision_config)
         self.touch_projection = nn.Linear(config.vision_config.hidden_size, config.projection_dim, bias=False)
-        
+
         self.decoder_embed = nn.Linear(config.projection_dim, decoder_config.hidden_size, bias=True)
         self.num_patches = self.touch_model.embeddings.num_patches
         self.patch_size = config.vision_config.patch_size
@@ -42,7 +42,7 @@ class TactileMAE(nn.Module):
 
         self.decoder_norm = nn.LayerNorm(decoder_config.hidden_size, eps=decoder_config.layer_norm_eps)
         self.decoder_pred = nn.Linear(decoder_config.hidden_size, decoder_config.patch_size**2 * decoder_config.num_channels, bias=True)
-        
+
         self.mask_token = nn.Parameter(torch.zeros(1, 1, decoder_config.hidden_size))
 
         if self.use_sensor_token:
@@ -55,7 +55,7 @@ class TactileMAE(nn.Module):
         self.touch_model.forward = self.touch_forward
         self.touch_model.embeddings.forward = self.emb_forward
 
-    
+
     def initialize_decoder(self):
         decoder_pos_embed = get_2d_sincos_pos_embed(self.decoder_pos_embed.shape[-1], int(self.num_patches**.5), cls_token=True)
         self.decoder_pos_embed.data.copy_(torch.from_numpy(decoder_pos_embed).float().unsqueeze(0))
@@ -63,6 +63,11 @@ class TactileMAE(nn.Module):
         torch.nn.init.normal_(self.mask_token, std=.02)
         if self.use_sensor_token:
             torch.nn.init.normal_(self.sensor_token, std=.02)
+
+        # 🔥 关键修复：初始化预测层权重，防止NaN
+        torch.nn.init.xavier_uniform_(self.decoder_pred.weight)
+        if self.decoder_pred.bias is not None:
+            torch.nn.init.constant_(self.decoder_pred.bias, 0)
 
     def random_masking(self, sequence, noise=None):
         """
@@ -292,7 +297,7 @@ class TactileVideoMAE(nn.Module):
             bias=False,
         )
         self.video_position_embedding = nn.Embedding(self.touch_model.embeddings.num_positions, self.touch_model.embeddings.embed_dim)
-        
+
         self.decoder_embed = nn.Linear(config.projection_dim, decoder_config.hidden_size, bias=True)
         self.num_patches = self.touch_model.embeddings.num_patches
         self.patch_size = config.vision_config.patch_size
@@ -303,7 +308,7 @@ class TactileVideoMAE(nn.Module):
         self.decoder_pred = nn.Linear(decoder_config.hidden_size, decoder_config.patch_size**2 * decoder_config.num_channels, bias=True)
 
         self.decoder_pred_video = nn.Linear(decoder_config.hidden_size, decoder_config.patch_size**2 * decoder_config.num_channels * 4, bias=True)
-        
+
         self.mask_token = nn.Parameter(torch.zeros(1, 1, decoder_config.hidden_size))
 
         if self.use_sensor_token:
@@ -317,7 +322,7 @@ class TactileVideoMAE(nn.Module):
         self.touch_model.forward = self.touch_forward
         self.touch_model.embeddings.forward = self.emb_forward
 
-    
+
     def initialize_decoder(self):
         decoder_pos_embed = get_2d_sincos_pos_embed(self.decoder_pos_embed.shape[-1], int(self.num_patches**.5), cls_token=True)
         self.decoder_pos_embed.data.copy_(torch.from_numpy(decoder_pos_embed).float().unsqueeze(0))
@@ -325,6 +330,15 @@ class TactileVideoMAE(nn.Module):
         torch.nn.init.normal_(self.mask_token, std=.02)
         if self.use_sensor_token:
             torch.nn.init.normal_(self.sensor_token, std=.02)
+
+        # 🔥 关键修复：初始化预测层权重，防止NaN
+        torch.nn.init.xavier_uniform_(self.decoder_pred.weight)
+        if self.decoder_pred.bias is not None:
+            torch.nn.init.constant_(self.decoder_pred.bias, 0)
+
+        torch.nn.init.xavier_uniform_(self.decoder_pred_video.weight)
+        if self.decoder_pred_video.bias is not None:
+            torch.nn.init.constant_(self.decoder_pred_video.bias, 0)
 
     def random_masking(self, sequence, noise=None):
         """
@@ -445,9 +459,9 @@ class TactileVideoMAE(nn.Module):
             # 联合训练模式：使用动态模式的 encoder/decoder
             latent, mask, ids_restore = self.forward_encoder(x[:, :3], sensor_type=sensor_type, data_type=1)
             pred = self.forward_decoder(latent, ids_restore, data_type=1, sensor_type=target_sensor_type)
-            # 计算两个 loss
-            loss_static, loss_dynamic = self.forward_loss_joint(x, pred, mask)
-            return loss_static, loss_dynamic, pred, mask
+            # 计算损失（返回4个值：static, dynamic, recon, pred）
+            loss_static, loss_dynamic, loss_recon, loss_pred = self.forward_loss_joint(x, pred, mask)
+            return loss_static, loss_dynamic, loss_recon, loss_pred, pred, mask
         else:
             # 原有模式
             if data_type == 0:
@@ -527,19 +541,35 @@ class TactileVideoMAE(nn.Module):
         if self.norm_pix_loss:
             mean = target.mean(dim=-1, keepdim=True)
             var = target.var(dim=-1, keepdim=True)
-            target = (target - mean) / (var + 1.e-6)**.5
+            # 🔥 增加epsilon提高数值稳定性
+            target = (target - mean) / (var + 1.e-4)**.5
         
         if data_type == 0:
+            # 静态模式
             loss = (pred - target) ** 2
             loss = loss.mean(dim=-1)  # [N, L], mean loss per patch
 
-            loss = (loss * mask).sum() / mask.sum()  # mean loss on removed patches
+            # 🔥 防止除零错误
+            mask_sum = mask.sum()
+            if mask_sum == 0:
+                print(f"⚠️ Warning: mask.sum() is 0 in static mode! Returning zero loss.")
+                return torch.tensor(0.0, device=x.device, requires_grad=True)
+            loss = (loss * mask).sum() / mask_sum.clamp(min=1.0)  # mean loss on removed patches
         else:
+            # 动态模式
             loss = (pred - target) ** 2
             loss_pred = loss[:, :, 3, :].mean(dim=-1)
             loss_recon = loss[:, :, :3, :].mean(dim=-2).mean(dim=-1)
+            
+            # 🔥 防止除零错误
+            mask_sum = mask.sum()
             L = loss.shape[1] * loss.shape[0]
-            loss = (loss_recon * mask).sum() / mask.sum() + loss_pred.sum() / L
+            if mask_sum == 0:
+                print(f"⚠️ Warning: mask.sum() is 0 in dynamic mode! Returning prediction loss only.")
+                # 至少保留预测损失
+                loss = loss_pred.sum() / max(L, 1)
+            else:
+                loss = (loss_recon * mask).sum() / mask_sum.clamp(min=1.0) + loss_pred.sum() / max(L, 1)
         
         return loss
     
@@ -555,6 +585,8 @@ class TactileVideoMAE(nn.Module):
         Returns:
             loss_static: 第 1 帧的重建 loss (标量)
             loss_dynamic: 前 3 帧重建 + 第 4 帧预测 loss (标量)
+            loss_recon: 前 3 帧重建 loss (标量) - 用于监控
+            loss_pred: 第 4 帧预测 loss (标量) - 用于监控
         """
         # Patchify: [B, 4, 3, H, W] -> [B, L, 4, patch_dim]
         target = self.patchify(x, data_type=1)  # data_type=1 表示视频模式
@@ -563,31 +595,45 @@ class TactileVideoMAE(nn.Module):
         if self.norm_pix_loss:
             mean = target.mean(dim=-1, keepdim=True)
             var = target.var(dim=-1, keepdim=True)
-            target = (target - mean) / (var + 1.e-6)**.5
+            # 🔥 增加epsilon提高数值稳定性，防止除零
+            target = (target - mean) / (var + 1.e-4)**.5
         
         # 计算 MSE: [B, L, 4, patch_dim]
         loss = (pred - target) ** 2
+        
+        # 🔥 关键修复：检查mask.sum()是否为0，防止除零错误
+        mask_sum = mask.sum()
+        if mask_sum == 0:
+            # 如果没有被掩码的patches，返回零损失（理论上不应该发生）
+            print(f"⚠️ Warning: mask.sum() is 0! This should not happen. Returning zero losses.")
+            device = x.device
+            zero_loss = torch.tensor(0.0, device=device, requires_grad=True)
+            return zero_loss, zero_loss, zero_loss, zero_loss
         
         # ========== 静态 loss：只计算第 1 帧的掩码重建 ==========
         # 提取第 1 帧: [B, L, patch_dim]
         loss_static = loss[:, :, 0, :].mean(dim=-1)  # [B, L]
         # 只计算被掩码的 patches
-        loss_static = (loss_static * mask).sum() / mask.sum()  # scalar
+        # 🔥 使用clamp确保mask_sum至少为一个很小的正数
+        loss_static = (loss_static * mask).sum() / mask_sum.clamp(min=1.0)  # scalar
         
         # ========== 动态 loss：前 3 帧重建 + 第 4 帧预测 ==========
         # 前 3 帧重建 (掩码区域): [B, L, 3, patch_dim] -> [B, L]
         loss_recon = loss[:, :, :3, :].mean(dim=-1).mean(dim=-1)  # [B, L]
-        loss_recon = (loss_recon * mask).sum() / mask.sum()  # scalar
+        # 🔥 使用clamp确保mask_sum至少为1
+        loss_recon = (loss_recon * mask).sum() / mask_sum.clamp(min=1.0)  # scalar
         
         # 第 4 帧预测 (全部区域): [B, L, patch_dim] -> scalar
         loss_pred = loss[:, :, 3, :].mean(dim=-1)  # [B, L]
         L = loss_pred.shape[0] * loss_pred.shape[1]  # B * L
+        # 🔥 确保L至少为1
+        L = max(L, 1)
         loss_pred = loss_pred.sum() / L  # scalar
         
         # 组合动态 loss
         loss_dynamic = loss_recon + loss_pred
         
-        return loss_static, loss_dynamic
+        return loss_static, loss_dynamic, loss_recon, loss_pred
 
     def patchify(self, imgs, data_type = None):
         """

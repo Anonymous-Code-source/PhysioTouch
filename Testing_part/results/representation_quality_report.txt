@@ -1,0 +1,22 @@
+======================================================================
+Stage-2b Phase-1 Representation Quality Test Report
+======================================================================
+
+Model: ./log/stage2b_phase1/best.pth
+Samples: 1536 (157 contacts × 3 sensors)
+
+======================================================================
+Clustering Metrics
+======================================================================
+avg_same_contact_dist         : 0.5923
+avg_diff_contact_dist         : 0.9964
+distance_ratio                : 1.6823
+silhouette_score              : 0.1964
+nearest_neighbor_accuracy     : 0.9961
+
+======================================================================
+Cross-Sensor Similarities (same contact)
+======================================================================
+GelSight-DIGIT      : 0.6870 ± 0.1116
+GelSight-DuraGel    : 0.8056 ± 0.0704
+DIGIT-DuraGel       : 0.7719 ± 0.0798

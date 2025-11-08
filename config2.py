@@ -55,14 +55,18 @@ def parse_args():
     # InfoMax-Share 损失权重配置
     parser.add_argument('--lambda_im', default=0.0, type=float,
                         help='InfoMax-Share 损失权重 (Stage-2a默认0.0，不使用去域)')
-    parser.add_argument('--lambda_im_start', default=0.05, type=float,
-                        help='Stage-2b 线性调度起始值 (default: 0.05)')
-    parser.add_argument('--lambda_im_end', default=0.2, type=float,
-                        help='Stage-2b 线性调度终点值 (default: 0.2)')
+    parser.add_argument('--lambda_im_start', default=0.0, type=float,
+                        help='Stage-2b 线性调度起始值 (default: 0.0, 改进: 延迟启动)')
+    parser.add_argument('--lambda_im_end', default=0.10, type=float,
+                        help='Stage-2b 线性调度终点值 (default: 0.10, 降低以保持判别性)')
+    parser.add_argument('--lambda_im_warmup_ratio', default=0.3, type=float,
+                        help='Lambda_im warmup阶段比例 (前N%%epoch不启用域不变性, default: 0.3)')
+    parser.add_argument('--lambda_im_rampup_ratio', default=0.4, type=float,
+                        help='Lambda_im rampup阶段比例 (中间N%%epoch渐进增加, default: 0.4)')
     
     # 对比学习参数
-    parser.add_argument('--temperature', default=0.07, type=float,
-                        help='InfoNCE 损失的温度参数τ，控制相似度的锐化程度 (default: 0.07)')
+    parser.add_argument('--temperature', default=0.05, type=float,
+                        help='InfoNCE 损失的温度参数τ，控制相似度的锐化程度 (default: 0.05, 降低以增强判别性)')
     parser.add_argument('--use_semi_hard_negatives', action='store_true', 
                         default=True,
                         help='是否使用半硬负样本采样策略，提升对比学习质量')
@@ -78,6 +82,14 @@ def parse_args():
                         help='Group-DRO 学习率η，控制权重更新速度 (default: 0.01)')
     parser.add_argument('--group_dro_step_size', default=0.01, type=float,
                         help='Group-DRO 步长α (default: 0.01)')
+    
+    # 方差正则化参数 (防止特征坍缩)
+    parser.add_argument('--use_variance_reg', action='store_true', default=True,
+                        help='是否启用方差正则化，防止特征坍缩 (default: True)')
+    parser.add_argument('--lambda_var', default=0.1, type=float,
+                        help='方差正则化权重 (default: 0.1)')
+    parser.add_argument('--target_std', default=0.15, type=float,
+                        help='目标表征标准差 (健康范围: 0.10-0.20, default: 0.15)')
 
     # ====================================================================
     # 🤖 模型参数 (✅ Stage-2 模型配置)
@@ -181,6 +193,10 @@ def parse_args():
                         help='每N个epoch进行一次验证集评估 (default: 5)')
     parser.add_argument('--keep_last_n', default=2, type=int,
                         help='只保留最近N个带编号的检查点，节省磁盘空间 (default: 2)')
+    parser.add_argument('--early_stopping_patience', default=15, type=int,
+                        help='Early Stopping耐心值：N个epoch无改进则停止 (default: 15, 0表示禁用)')
+    parser.add_argument('--early_stopping_min_delta', default=0.001, type=float,
+                        help='Early Stopping最小改进阈值 (default: 0.001)')
 
     # ====================================================================
     # 📡 Wandb 参数 (✅ Stage-2 专用实验跟踪)
@@ -253,27 +269,35 @@ def get_stage2a_defaults():
 
 def get_stage2b_defaults():
     """
-    Stage-2b 默认配置：去域优化
+    Stage-2b 默认配置：去域优化 (改进版)
     
     目标: 显式移除传感器身份信息，增强跨域泛化
-    策略: Multi-Positive InfoNCE + InfoMax-Share (线性增长)
+    策略: Multi-Positive InfoNCE + InfoMax-Share (延迟启动+渐进增长)
+    
+    改进点:
+    - Temperature降低: 0.07 → 0.05 (增强判别性)
+    - Lambda_im降低: 0.05→0.2 改为 0.0→0.10 (减少特征坍缩)
+    - 延迟启动: 前30% epoch专注判别学习
+    - 渐进增长: 中间40% epoch逐步引入域不变性
     """
     return {
         'stage': '2b',
         'epochs': 60,
         'batch_size': 64,
-        'lambda_im_start': 0.05,  # 线性增长起点
-        'lambda_im_end': 0.2,     # 线性增长终点
+        'lambda_im_start': 0.0,       # 延迟启动，从0开始
+        'lambda_im_end': 0.10,        # 降低最大值，避免特征坍缩
+        'lambda_im_warmup_ratio': 0.3,  # 前30% epoch (18 epochs) lambda_im=0
+        'lambda_im_rampup_ratio': 0.4,  # 中间40% epoch (24 epochs) 渐进增长
         'lr': 3e-4,
         'lr_encoder': 1e-4,
         'freeze_blocks': 8,
         'warmup_epochs': 5,
-        'temperature': 0.07,
+        'temperature': 0.05,          # 降低温度，增强判别性
         'use_semi_hard_negatives': True,
         'resume': './log/stage2a_alignment/best.pth',  # 从Stage-2a衔接
-        'output_dir': './log/stage2b_infomax',
-        'log_dir': './log/stage2b_infomax',
-        'wandb_name': 'stage2b_infomax',
+        'output_dir': './log/stage2b_improved',
+        'log_dir': './log/stage2b_improved',
+        'wandb_name': 'stage2b_improved',
     }
 
 

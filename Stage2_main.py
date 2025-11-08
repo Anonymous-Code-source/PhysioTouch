@@ -45,16 +45,34 @@ def get_lambda_im_schedule(epoch, args):
     获取当前 epoch 的 lambda_im 值
     
     Stage-2a: lambda_im = 0 (只对齐)
-    Stage-2b: lambda_im 线性增长 (0.05 → 0.2)
+    Stage-2b: lambda_im 延迟启动 + 渐进增长
+        - 前30% epochs: lambda_im = 0 (专注判别学习)
+        - 中间40% epochs: lambda_im 线性增长 0 → lambda_im_end
+        - 后30% epochs: lambda_im = lambda_im_end (平衡状态)
     Stage-2c: lambda_im = 0.2 (固定)
     """
     if args.stage == '2a':
         return 0.0
     elif args.stage == '2b':
-        # 线性增长
-        progress = epoch / args.epochs
-        lambda_im = args.lambda_im_start + (args.lambda_im_end - args.lambda_im_start) * progress
-        return lambda_im
+        # 延迟启动策略 (改进版)
+        warmup_ratio = getattr(args, 'lambda_im_warmup_ratio', 0.3)  # 前30%不启用
+        rampup_ratio = getattr(args, 'lambda_im_rampup_ratio', 0.4)  # 中间40%渐进
+        
+        total_epochs = args.epochs
+        warmup_epochs = int(total_epochs * warmup_ratio)
+        rampup_epochs = int(total_epochs * rampup_ratio)
+        
+        if epoch < warmup_epochs:
+            # 阶段1: 专注判别学习
+            return 0.0
+        elif epoch < warmup_epochs + rampup_epochs:
+            # 阶段2: 渐进引入域不变性
+            progress = (epoch - warmup_epochs) / rampup_epochs
+            lambda_im = args.lambda_im_start + (args.lambda_im_end - args.lambda_im_start) * progress
+            return lambda_im
+        else:
+            # 阶段3: 平衡状态
+            return args.lambda_im_end
     elif args.stage == '2c':
         return args.lambda_im_end
     else:
@@ -243,8 +261,15 @@ def main(args):
     print(f'Start epoch: {args.start_epoch}')
     print(f'Stage: {args.stage}')
     
-    best_val_loss = float('inf')
+    # 使用 same_contact_sim 作为主指标（越高越好）
+    best_same_sim = -1.0
+    best_diff_sim = float('inf')
     best_epoch = -1
+    
+    # Early Stopping设置
+    early_stopping_patience = getattr(args, 'early_stopping_patience', 15)
+    early_stopping_min_delta = getattr(args, 'early_stopping_min_delta', 0.001)
+    epochs_no_improve = 0
     
     start_time = time.time()
     
@@ -285,10 +310,51 @@ def main(args):
                 wandb_log=use_wandb
             )
             
-            # 更新最佳模型
-            if val_stats['loss'] < best_val_loss:
-                best_val_loss = val_stats['loss']
+            # ================================================================
+            # 域判别器崩溃检测和告警
+            # ================================================================
+            if misc.is_main_process():
+                domain_collapse_ratio = val_stats.get('domain_collapse_ratio', 0.0)
+                domain_acc_std = val_stats.get('domain_acc_std', 0.0)
+                domain_acc_gelsight = val_stats.get('domain_acc_gelsight', 0.0)
+                domain_acc_digit = val_stats.get('domain_acc_digit', 0.0)
+                domain_acc_duragel = val_stats.get('domain_acc_duragel', 0.0)
+                
+                # 检测严重崩溃（超过50%的batch出现崩溃）
+                if domain_collapse_ratio > 0.5:
+                    print(f'\n🚨🚨🚨 CRITICAL WARNING: Domain Discriminator Collapse! 🚨🚨🚨')
+                    print(f'   Collapse detected in {domain_collapse_ratio*100:.1f}% of validation batches!')
+                    print(f'   Per-class acc: GelSight={domain_acc_gelsight*100:.1f}%, DIGIT={domain_acc_digit*100:.1f}%, DuraGel={domain_acc_duragel*100:.1f}%')
+                    print(f'   Std={domain_acc_std:.4f} (should be < 0.05)')
+                    print(f'   Recommendation: Consider reducing lambda_im or stopping training')
+                    print(f'   Training may be producing degenerate representations!\n')
+                
+                # 检测部分崩溃（10-50%）
+                elif domain_collapse_ratio > 0.1:
+                    print(f'\n⚠️  WARNING: Potential domain discriminator instability')
+                    print(f'   Collapse detected in {domain_collapse_ratio*100:.1f}% of validation batches')
+                    print(f'   Per-class acc: GelSight={domain_acc_gelsight*100:.1f}%, DIGIT={domain_acc_digit*100:.1f}%, DuraGel={domain_acc_duragel*100:.1f}%')
+                    print(f'   Monitor closely in next epochs\n')
+            
+            # 更新最佳模型（基于 same_contact_sim）
+            current_same_sim = val_stats['same_contact_sim']
+            current_diff_sim = val_stats['diff_contact_sim']
+            
+            # 主指标：same_contact_sim（越高越好）
+            # 辅助约束：diff_contact_sim < 0.3（不同触摸相似度不能太高）
+            is_best = False
+            
+            if current_diff_sim < 0.3:  # 辅助约束：确保模型没有崩溃
+                if current_same_sim > best_same_sim + early_stopping_min_delta:
+                    # 显著改进
+                    is_best = True
+                    improvement_msg = f"same_sim: {best_same_sim:.4f} → {current_same_sim:.4f} (+{current_same_sim - best_same_sim:.4f})"
+            
+            if is_best:
+                best_same_sim = current_same_sim
+                best_diff_sim = current_diff_sim
                 best_epoch = epoch
+                epochs_no_improve = 0
                 
                 if misc.is_main_process():
                     save_path = os.path.join(args.output_dir, 'best.pth')
@@ -298,26 +364,38 @@ def main(args):
                         'epoch': epoch,
                         'scaler': loss_scaler.state_dict(),
                         'args': args,
-                        'val_loss': best_val_loss
+                        'val_same_sim': best_same_sim,
+                        'val_diff_sim': best_diff_sim
                     }, save_path)
                     print(f'✅ Best model saved: {save_path}')
+                    print(f'   {improvement_msg}')
+                    print(f'   diff_sim: {current_diff_sim:.4f} (辅助约束通过)')
+            else:
+                # 无改进
+                epochs_no_improve += 1
+                if misc.is_main_process():
+                    reason = ""
+                    if current_diff_sim >= 0.3:
+                        reason = f" (diff_sim={current_diff_sim:.4f} >= 0.3, 辅助约束未通过)"
+                    else:
+                        reason = f" (same_sim={current_same_sim:.4f} <= {best_same_sim:.4f})"
+                    print(f'⚠️  No improvement for {epochs_no_improve} epochs (best: {best_same_sim:.4f} at epoch {best_epoch}){reason}')
+            
+            # Early Stopping检查
+            if early_stopping_patience > 0 and epochs_no_improve >= early_stopping_patience:
+                if misc.is_main_process():
+                    print(f'\n🛑 Early Stopping triggered!')
+                    print(f'   No improvement for {early_stopping_patience} epochs')
+                    print(f'   Best same_contact_sim: {best_same_sim:.4f} (epoch {best_epoch})')
+                    print(f'   Best diff_contact_sim: {best_diff_sim:.4f}')
+                    print(f'   Stopping training at epoch {epoch}')
+                break
         
         # ================================================================
-        # 保存 checkpoint
+        # 保存 checkpoint (只保存 last.pth)
         # ================================================================
         if misc.is_main_process():
-            if epoch % args.save_freq == 0 or epoch == args.epochs - 1:
-                save_path = os.path.join(args.output_dir, f'checkpoint-{epoch}.pth')
-                torch.save({
-                    'model': model_without_ddp.state_dict(),
-                    'optimizer': optimizer.state_dict(),
-                    'epoch': epoch,
-                    'scaler': loss_scaler.state_dict(),
-                    'args': args,
-                }, save_path)
-                print(f'💾 Checkpoint saved: {save_path}')
-            
-            # 保存最后一个 epoch
+            # 每个epoch更新last.pth
             save_path = os.path.join(args.output_dir, 'last.pth')
             torch.save({
                 'model': model_without_ddp.state_dict(),
@@ -326,6 +404,10 @@ def main(args):
                 'scaler': loss_scaler.state_dict(),
                 'args': args,
             }, save_path)
+            
+            # 只在第一个和最后一个epoch打印保存信息
+            if epoch == args.start_epoch or epoch == args.epochs - 1:
+                print(f'💾 Last checkpoint saved: {save_path}')
         
         # Wandb 日志
         if use_wandb:
@@ -336,7 +418,8 @@ def main(args):
                 'train/loss_im': train_stats['loss_im'],
                 'train/lr': train_stats['lr'],
                 'lambda_im': lambda_im,
-                'best_val_loss': best_val_loss,
+                'best_same_sim': best_same_sim,
+                'best_diff_sim': best_diff_sim,
                 'best_epoch': best_epoch
             })
     
@@ -350,8 +433,12 @@ def main(args):
     print('Training Completed')
     print('=' * 70)
     print(f'Total time: {total_time_str}')
-    print(f'Best val loss: {best_val_loss:.4f} (epoch {best_epoch})')
-    print(f'Checkpoints saved to: {args.output_dir}')
+    print(f'Best same_contact_sim: {best_same_sim:.4f} (epoch {best_epoch})')
+    print(f'Best diff_contact_sim: {best_diff_sim:.4f}')
+    print(f'\n📂 Saved models:')
+    print(f'   - best.pth: Best same_contact_sim (epoch {best_epoch})')
+    print(f'   - last.pth: Last epoch (epoch {args.epochs - 1})')
+    print(f'\n💾 Output directory: {args.output_dir}')
     
     if use_wandb:
         wandb.finish()

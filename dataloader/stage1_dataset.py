@@ -37,6 +37,38 @@ class PretrainDataset_Contact(Dataset):
             {  
                 'root_dir': '/data/tactile_datasets/S1_dataset/Tacquad/',  
                 'csv_file': '/data/tactile_datasets/S1_dataset/Tacquad/Tacquad.csv'  
+            },
+            {  
+                'root_dir': '/data/tactile_datasets/S1_dataset/Cloth/',  
+                'csv_file': '/data/tactile_datasets/S1_dataset/Cloth/Cloth.csv'  
+            },
+            {  
+                'root_dir': '/data/tactile_datasets/S1_dataset/Octopi/',  
+                'csv_file': '/data/tactile_datasets/S1_dataset/Octopi/Octopi.csv'  
+            },
+            {  
+                'root_dir': '/data/tactile_datasets/S1_dataset/OFR/',  
+                'csv_file': '/data/tactile_datasets/S1_dataset/OFR/OFR.csv'  
+            },
+            {  
+                'root_dir': '/data/tactile_datasets/S1_dataset/SSVTP/',  
+                'csv_file': '/data/tactile_datasets/S1_dataset/SSVTP/SSVTP.csv'  
+            },
+            {  
+                'root_dir': '/data/tactile_datasets/S1_dataset/TAG/',  
+                'csv_file': '/data/tactile_datasets/S1_dataset/TAG/TAG.csv'  
+            },
+            {  
+                'root_dir': '/data/tactile_datasets/S1_dataset/TVL/',  
+                'csv_file': '/data/tactile_datasets/S1_dataset/TVL/TVL.csv'  
+            },
+            {  
+                'root_dir': '/data/tactile_datasets/S1_dataset/VIsGel/',  
+                'csv_file': '/data/tactile_datasets/S1_dataset/VIsGel/VIsGel.csv'  
+            },
+            {  
+                'root_dir': '/data/tactile_datasets/S1_dataset/YCB/',  
+                'csv_file': '/data/tactile_datasets/S1_dataset/YCB/YCB.csv'  
             }
         ]  
 

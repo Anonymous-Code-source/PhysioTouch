@@ -69,7 +69,7 @@ torchrun --nproc_per_node=4 --master_port=29501 Stage2_main.py \
     --log_dir ./log/stage2a_mixed \
     --save_freq 5 \
     --eval_freq 2 \
-    --wandb_project PhysioTouch-Stage2 \
+    --wandb_project PhysioTouch-Stage2a \
     --wandb_name stage2a_mixed_all_data \
     2>&1 | tee ./log/stage2a_mixed.log
 

@@ -157,7 +157,8 @@ def build_stage2_dataloader(
             csv_file=f'{data_root_fine}contact_fine.csv',
             data_root=f'{data_root_fine}data_fine',
             data_type='fine',
-            transform=transform
+            transform=transform,
+            group_id=0  # Fine组
         )
         datasets.append(fine_dataset)
         group_labels.extend([0] * len(fine_dataset))  # Group 0: Fine
@@ -175,7 +176,8 @@ def build_stage2_dataloader(
             csv_file=f'{data_root_indoor}contact_indoor.csv',
             data_root=f'{data_root_indoor}data_indoor',
             data_type='coarse_indoor',
-            transform=transform
+            transform=transform,
+            group_id=1  # Indoor组
         )
         datasets.append(indoor_dataset)
         group_labels.extend([1] * len(indoor_dataset))  # Group 1: Indoor
@@ -193,7 +195,8 @@ def build_stage2_dataloader(
             csv_file=f'{data_root_outdoor}contact_outdoor.csv',
             data_root=f'{data_root_outdoor}data_outdoor',
             data_type='coarse_outdoor',
-            transform=transform
+            transform=transform,
+            group_id=2  # Outdoor组
         )
         datasets.append(outdoor_dataset)
         group_labels.extend([2] * len(outdoor_dataset))  # Group 2: Outdoor

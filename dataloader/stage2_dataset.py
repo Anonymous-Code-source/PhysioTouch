@@ -39,6 +39,7 @@ class Stage2PairedDataset(Dataset):
         csv_file: str,
         data_root: str,
         data_type: str = 'fine',
+        group_id: int = 0,
         transform=None,
         min_sequence_length: int = 4,
         base_sensor: str = 'gelsight'
@@ -48,6 +49,7 @@ class Stage2PairedDataset(Dataset):
             csv_file: CSV 文件路径
             data_root: 数据根目录
             data_type: 'fine' or 'coarse'（仅用于标记）
+            group_id: Group-DRO分组ID (0=Fine, 1=Indoor, 2=Outdoor)
             transform: torchvision.transforms
             min_sequence_length: 最小序列长度（默认 4）
             base_sensor: 基准传感器（默认 'gelsight'）
@@ -55,6 +57,7 @@ class Stage2PairedDataset(Dataset):
         self.csv_file = csv_file
         self.data_root = Path(data_root)
         self.data_type = data_type
+        self.group_id = group_id
         self.transform = transform
         self.min_sequence_length = min_sequence_length
         self.base_sensor = base_sensor
@@ -108,7 +111,8 @@ class Stage2PairedDataset(Dataset):
                 'duragel':  [4, 3, 224, 224],
                 'object':   str,
                 'frame':    int,
-                'data_type': str
+                'data_type': str,
+                'group_label': int  # 0=Fine, 1=Indoor, 2=Outdoor
             }
         """
         obj_name, base_frame = self.samples[idx]
@@ -133,7 +137,8 @@ class Stage2PairedDataset(Dataset):
             'duragel':  images['duragel'],
             'object':   obj_name,
             'frame':    base_frame,
-            'data_type': self.data_type
+            'data_type': self.data_type,
+            'group_label': self.group_id  # 添加Group-DRO标签
         }
     
     def _load_sensor_sequence(self, obj_name, sensor, center_frame):

@@ -64,7 +64,7 @@ def infomax_uniform_kl_loss(z, discriminator, num_sensors=3, eps=1e-8):
 
 def compute_domain_probe_accuracy(z_dict, discriminator):
     """
-    计算域探针准确率（用于监控）
+    计算域探针准确率（用于监控）- 简化版，向后兼容
     
     Args:
         z_dict: Dict[str, Tensor]
@@ -96,6 +96,99 @@ def compute_domain_probe_accuracy(z_dict, discriminator):
         accuracy = (pred == all_labels).float().mean().item()
     
     return accuracy
+
+
+def compute_domain_metrics_detailed(z_dict, discriminator):
+    """
+    计算详细的域判别器指标（用于检测判别器崩溃）
+    
+    Args:
+        z_dict: Dict[str, Tensor]
+            {'gelsight': [B, 128], 'digit': [B, 128], 'duragel': [B, 128]}
+        discriminator: DomainDiscriminator
+            域判别器
+    
+    Returns:
+        metrics: Dict[str, float]
+            {
+                'domain_acc': float,  # 整体准确率
+                'domain_acc_gelsight': float,  # GelSight 识别准确率
+                'domain_acc_digit': float,  # DIGIT 识别准确率
+                'domain_acc_duragel': float,  # DuraGel 识别准确率
+                'domain_acc_std': float,  # Per-class acc 标准差
+                'domain_pred_ratio_0': float,  # 预测为 GelSight 的比例
+                'domain_pred_ratio_1': float,  # 预测为 DIGIT 的比例
+                'domain_pred_ratio_2': float,  # 预测为 DuraGel 的比例
+                'domain_entropy': float,  # 预测分布的熵
+                'domain_is_collapsed': bool,  # 是否崩溃
+            }
+    """
+    sensors = ['gelsight', 'digit', 'duragel']
+    sensor_to_idx = {s: i for i, s in enumerate(sensors)}
+    
+    # 准备数据
+    z_gelsight = z_dict['gelsight']
+    z_digit = z_dict['digit']
+    z_duragel = z_dict['duragel']
+    
+    B = z_gelsight.shape[0]
+    device = z_gelsight.device
+    
+    with torch.no_grad():
+        # 获取预测
+        pred_gelsight, _ = discriminator.predict(z_gelsight)
+        pred_digit, _ = discriminator.predict(z_digit)
+        pred_duragel, _ = discriminator.predict(z_duragel)
+        
+        # ===== 1. 计算 Per-Class Accuracy =====
+        acc_gelsight = (pred_gelsight == 0).float().mean().item()
+        acc_digit = (pred_digit == 1).float().mean().item()
+        acc_duragel = (pred_duragel == 2).float().mean().item()
+        
+        # 整体准确率
+        all_correct = (pred_gelsight == 0).sum() + (pred_digit == 1).sum() + (pred_duragel == 2).sum()
+        domain_acc = (all_correct.float() / (3 * B)).item()
+        
+        # ===== 2. 计算标准差（检测崩溃） =====
+        per_class_accs = torch.tensor([acc_gelsight, acc_digit, acc_duragel], device=device)
+        domain_acc_std = per_class_accs.std().item()
+        
+        # ===== 3. 计算预测分布 =====
+        pred_all = torch.cat([pred_gelsight, pred_digit, pred_duragel])  # [3B]
+        pred_counts = torch.bincount(pred_all, minlength=3)  # [3]
+        pred_ratios = pred_counts.float() / (3 * B)
+        
+        pred_ratio_0 = pred_ratios[0].item()  # 预测为 GelSight 的比例
+        pred_ratio_1 = pred_ratios[1].item()  # 预测为 DIGIT 的比例
+        pred_ratio_2 = pred_ratios[2].item()  # 预测为 DuraGel 的比例
+        
+        # ===== 4. 计算熵 =====
+        # 熵越高 = 越接近均匀分布（真随机）
+        # 最大熵 = log(3) ≈ 1.0986
+        epsilon = 1e-8
+        pred_ratios_safe = pred_ratios + epsilon
+        domain_entropy = -(pred_ratios_safe * torch.log(pred_ratios_safe)).sum().item()
+        
+        # ===== 5. 检测崩溃 =====
+        # 崩溃条件：
+        #   1. 标准差过大（> 0.4）
+        #   2. 某个类别预测比例过高（> 0.8）
+        is_collapsed = (domain_acc_std > 0.4) or (
+            (pred_ratio_0 > 0.8) or (pred_ratio_1 > 0.8) or (pred_ratio_2 > 0.8)
+        )
+    
+    return {
+        'domain_acc': domain_acc,
+        'domain_acc_gelsight': acc_gelsight,
+        'domain_acc_digit': acc_digit,
+        'domain_acc_duragel': acc_duragel,
+        'domain_acc_std': domain_acc_std,
+        'domain_pred_ratio_0': pred_ratio_0,
+        'domain_pred_ratio_1': pred_ratio_1,
+        'domain_pred_ratio_2': pred_ratio_2,
+        'domain_entropy': domain_entropy,
+        'domain_is_collapsed': is_collapsed,
+    }
 
 
 def compute_representation_std(z_dict):

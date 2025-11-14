@@ -254,8 +254,9 @@ def main(args):
     for epoch in range(args.start_epoch, args.epochs):
         # 🔧 修复：完全固定随机种子，每个epoch使用完全相同的数据顺序
         # 这样可以彻底消除数据分布变化导致的loss波动
-        sampler_train.set_epoch(0)  # 始终设置为0，而不是epoch  
-        
+        # sampler_train.set_epoch(0)  # 始终设置为0，而不是epoch  
+        sampler_train.set_epoch(epoch)  # 使用epoch  
+
         # ⭐ 使用支持静态重建的训练函数
         train_stats = train_one_epoch(  
             model=model,  

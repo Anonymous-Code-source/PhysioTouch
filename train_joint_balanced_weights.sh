@@ -70,9 +70,9 @@ torchrun \
     --master_port=$MASTER_PORT \
     Main_stage1.py \
     --batch_size 128 \
-    --epochs 100 \
+    --epochs 20 \
     --blr 5e-4 \
-    --warmup_epochs 60 \
+    --warmup_epochs 5 \
     --min_lr 1e-6 \
     --num_workers 8 \
     --output_dir ${OUTPUT_DIR} \
@@ -94,4 +94,3 @@ echo "  - best.pth: 最佳模型"
 echo "  - last.pth: 最后一个epoch"
 echo "  - log.txt: 训练日志"
 echo "========================================="
-
